@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <title>LEXICON//TERM Unit Tests</title>
+  <script src="../vendor/jszip.min.js"></script>
+  <script src="../vendor/sql-wasm.js"></script>
+  <style>
+    body { background: #070a0f; color: #e6edf3; font-family: monospace; padding: 20px; }
+    .pass { color: #39ff88; }
+    .fail { color: #ff5f56; }
+  </style>
+</head>
+<body>
+  <h2>LEXICON//TERM Automated Test Suite</h2>
+  <pre id="output">Running tests...</pre>
+  <script type="module">
+    import { createCardRecord, evaluateReview, buildStudyQueue, summarizeCards, getLocalDateKey, DAY_MS } from '../src/srs.js';
+    import { maskWordInSentence, unwrapAnkiCloze, buildQuestion } from '../src/cloze.js';
+    import { cleanAnkiText, parseDelimitedText, parseJsonImport, parseApkgBuffer, guessFieldMapping, toggleDelimitedHeaderMode } from '../src/importer.js';
+    import { computeAnalytics } from '../src/charts.js';
+    import { createStarterDataset } from '../src/seed.js';
+    import { createToeic700Dataset, TOEIC_700_WORDS } from '../src/toeic700.js';
+
+    const results = [];
+    function assert(cond, msg) {
+      if (!cond) throw new Error('Assertion failed: ' + msg);
+    }
+    async function test(name, fn) {
+      try {
+        await fn();
+        results.push({ name, ok: true });
+      } catch (err) {
+        results.push({ name, ok: false, error: err.message || String(err) });
+      }
+    }
+
+    await test('SRS: good progression and again relearn', () => {
+      const now = new Date('2026-11-27T10:00:00').getTime();
+      let card = createCardRecord({ deckId: 'd1', word: 'resilient', meaning: '有彈性的', now });
+      assert(card.level === 0, 'starts at Lv.0');
+      let res = evaluateReview(card, 'good', now);
+      assert(res.updatedCard.level === 1 && res.intervalDays === 1, 'Lv.0 -> Lv.1 (1d)');
+      res = evaluateReview(res.updatedCard, 'good', now + DAY_MS);
+      assert(res.updatedCard.level === 2 && res.intervalDays === 3, 'Lv.1 -> Lv.2 (3d)');
+      res = evaluateReview(res.updatedCard, 'again', now + 2 * DAY_MS);
+      assert(res.updatedCard.level === 0 && res.relearnToday === true && res.updatedCard.lapses === 1, 'again drops level and flags relearn');
+    });
+
+    await test('SRS: queue prioritizes due cards before new cards', () => {
+      const now = Date.now();
+      const futureCard = { ...createCardRecord({ deckId: 'd1', word: 'future', meaning: '未來', now }), level: 2, lastReviewedAt: now - DAY_MS, dueAt: now + 3 * DAY_MS };
+      const newCard = createCardRecord({ deckId: 'd1', word: 'newbie', meaning: '新手', now });
+      const dueCard = { ...createCardRecord({ deckId: 'd1', word: 'due', meaning: '到期', now }), level: 1, lastReviewedAt: now - 2 * DAY_MS, dueAt: now - 1000 };
+      const q = buildStudyQueue([futureCard, newCard, dueCard], { now });
+      assert(q.length === 2, 'future card excluded');
+      assert(q[0].word === 'due' && q[1].word === 'newbie', 'due before new');
+    });
+
+    await test('Cloze: inflections & Anki cloze unwrap', () => {
+      assert(unwrapAnkiCloze('This is {{c1::resilient::adj}} code.') === 'This is resilient code.', 'unwrapAnkiCloze');
+      const m1 = maskWordInSentence('We are mitigating the major risks.', 'mitigate');
+      assert(m1 && m1.matchedText === 'mitigating' && m1.maskedSentence.includes('_______'), 'drops -e + ing');
+      const m2 = maskWordInSentence('Traffic fluctuated wildly yesterday.', 'fluctuate');
+      assert(m2 && m2.matchedText === 'fluctuated', 'drops -e + ed');
+      const m3 = maskWordInSentence('She studies hard every night.', 'study');
+      assert(m3 && m3.matchedText === 'studies', 'y -> ies');
+      const m4 = maskWordInSentence('No matching token here.', 'ubiquitous');
+      assert(m4 === null, 'returns null when missing');
+    });
+
+    await test('Cloze: buildQuestion mode switching & fallback', () => {
+      const pool = [
+        { ...createCardRecord({ deckId: 'd1', word: 'mitigate', meaning: '減輕', pos: 'v.', example: 'We mitigate risks.' }), level: 2 },
+        { ...createCardRecord({ deckId: 'd1', word: 'allocate', meaning: '分配', pos: 'v.', example: 'No match sentence.' }), level: 2 },
+        createCardRecord({ deckId: 'd1', word: 'expedite', meaning: '加速', pos: 'v.' }),
+        createCardRecord({ deckId: 'd1', word: 'scrutinize', meaning: '審視', pos: 'v.' }),
+      ];
+      const qFlash = buildQuestion({ ...pool[0], level: 0 }, pool);
+      assert(qFlash.mode === 'flashcard', 'Lv.0 uses flashcard');
+      const qCloze = buildQuestion(pool[0], pool);
+      assert(qCloze.mode === 'cloze' && qCloze.options.length === 4, 'Lv.2 with example uses cloze 4-choice');
+      const qFallback = buildQuestion(pool[1], pool);
+      assert(qFallback.mode === 'mcq_meaning' && qFallback.options.length === 4, 'unmatched sentence falls back to mcq_meaning');
+      const qTiny = buildQuestion(pool[0], pool.slice(0, 2));
+      assert(qTiny.mode === 'flashcard', '<4 cards falls back to flashcard');
+    });
+
+    await test('Importer: CSV/TSV & JSON parsing + mapping guess', () => {
+      const csv = '\uFEFFword,meaning,example\n"mitigate","減輕, 緩和","We mitigate risks."\n"concise","簡潔的","Keep it concise."';
+      const parsed = parseDelimitedText(csv, 'test.csv');
+      assert(parsed.hasHeaderRow === true && parsed.rows.length === 2, 'CSV parsed 2 rows');
+      assert(parsed.rows[0].meaning === '減輕, 緩和', 'quoted comma preserved');
+      const map = guessFieldMapping(parsed.headers, parsed.rows);
+      assert(map.word === 'word' && map.meaning === 'meaning' && map.example === 'example', 'guessed mapping');
+      const toggled = toggleDelimitedHeaderMode(parsed, false);
+      assert(toggled.rows.length === 3, 'toggling header off includes row 0');
+
+      const jsonRes = parseJsonImport(JSON.stringify([{ word: 'feasible', meaning: '可行的' }]), 'test.json');
+      assert(jsonRes.rows.length === 1 && jsonRes.rows[0].word === 'feasible', 'JSON parsed');
+    });
+
+    await test('Importer: Real Anki .apkg (JSZip + sql.js) roundtrip', async () => {
+      // Note: parseApkgBuffer looks for ./vendor/sql-wasm.wasm relative to page;
+      // from tests/unit.html, let's verify initSqlJs works by passing locateFile override or testing from root!
+      // Let's initialize sql.js here with ../vendor/ first to construct a synthetic .apkg binary:
+      const SQL = await window.initSqlJs({ locateFile: (f) => '../vendor/' + f });
+      const sqlDb = new SQL.Database();
+      sqlDb.run('CREATE TABLE col (id integer primary key, models text, decks text);');
+      sqlDb.run('CREATE TABLE notes (id integer primary key, mid integer, flds text);');
+      const models = {
+        '1001': {
+          name: 'Vocab',
+          flds: [{ name: 'Word' }, { name: 'Meaning' }, { name: 'Example' }],
+        },
+      };
+      const decks = { '1': { name: 'Default' }, '2': { name: 'Root::GRE_Sample' } };
+      sqlDb.run('INSERT INTO col VALUES (1, ?, ?);', [JSON.stringify(models), JSON.stringify(decks)]);
+      sqlDb.run('INSERT INTO notes VALUES (10, 1001, ?);', [
+        '<b>ephemeral</b>\x1f短暫的&nbsp;[sound:ephemeral.mp3]\x1f<div>Knowledge can be {{c1::ephemeral}}.</div>',
+      ]);
+      const binaryDb = sqlDb.export();
+      sqlDb.close();
+
+      const zip = new window.JSZip();
+      zip.file('collection.anki2', binaryDb);
+      const apkgBuf = await zip.generateAsync({ type: 'arraybuffer' });
+
+      // Pre-warm window.initSqlJs wrapper so ./vendor/ resolves cleanly from /tests/
+      const origInit = window.initSqlJs;
+      window.initSqlJs = (opts) => origInit({ locateFile: (f) => '../vendor/' + f });
+      const parsed = await parseApkgBuffer(apkgBuf, 'sample.apkg');
+      window.initSqlJs = origInit;
+
+      assert(parsed.deckName === 'GRE_Sample', 'extracted nested deck name: ' + parsed.deckName);
+      assert(parsed.rows.length === 1, 'parsed 1 note');
+      assert(parsed.rows[0].Word === 'ephemeral', 'cleaned HTML word');
+      assert(parsed.rows[0].Meaning === '短暫的', 'stripped sound & nbsp');
+      assert(parsed.rows[0].Example === 'Knowledge can be ephemeral.', 'unwrapped cloze & div');
+    });
+
+    await test('Analytics: computeAnalytics streak & hardest words', () => {
+      const now = Date.now();
+      const decks = [{ id: 'd1', name: 'Deck 1' }];
+      const cards = [
+        { ...createCardRecord({ deckId: 'd1', word: 'hardword', meaning: '難字', now }), wrongCount: 4, correctCount: 1, lapses: 2 },
+      ];
+      const logs = [
+        { id: 'l1', cardId: cards[0].id, deckId: 'd1', outcome: 'wrong', reviewedAt: now, dateKey: getLocalDateKey(now) },
+        { id: 'l2', cardId: cards[0].id, deckId: 'd1', outcome: 'correct', reviewedAt: now - DAY_MS, dateKey: getLocalDateKey(now - DAY_MS) },
+      ];
+      const a = computeAnalytics(decks, cards, logs, now);
+      assert(a.streak === 2, '2-day streak');
+      assert(a.hardestWords.length === 1 && a.hardestWords[0].word === 'hardword', 'hardest word ranked');
+    });
+
+    await test('TOEIC 700+ Deck: 120 unique words, non-overlapping, 100% cloze-matchable', () => {
+      const starter = createStarterDataset();
+      const toeic = createToeic700Dataset();
+      assert(TOEIC_700_WORDS.length === 120, 'has 120 TOEIC 700+ words, got ' + TOEIC_700_WORDS.length);
+      const starterWords = new Set(starter.cards.map((c) => c.word.toLowerCase()));
+      const seen = new Set();
+      for (const item of toeic.cards) {
+        const w = item.word.toLowerCase();
+        assert(!seen.has(w), 'duplicate word in TOEIC 700+: ' + item.word);
+        assert(!starterWords.has(w), 'overlaps starter deck: ' + item.word);
+        seen.add(w);
+        assert(item.phonetic && item.pos && item.meaning && item.example && item.exampleMeaning, 'complete fields for ' + item.word);
+        const masked = maskWordInSentence(item.example, item.word);
+        assert(masked !== null, 'cloze match failed for ' + item.word + ' in: ' + item.example);
+      }
+    });
+
+    const passed = results.filter((r) => r.ok).length;
+    const failed = results.length - passed;
+    const out = document.getElementById('output');
+    out.innerHTML = results
+      .map((r) =>
+        r.ok
+          ? `<div class="pass">[PASS] ${r.name}</div>`
+          : `<div class="fail">[FAIL] ${r.name} -> ${r.error}</div>`
+      )
+      .join('') + `\n<div id="summary" data-passed="${passed}" data-failed="${failed}">TOTAL: ${passed}/${results.length} PASSED</div>`;
+  </script>
+</body>
+</html>

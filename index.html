@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LEXICON//TERM — 極客鍵盤流背單字終端</title>
+  <link rel="stylesheet" href="./styles/terminal.css" />
+  <script src="./vendor/jszip.min.js"></script>
+  <script src="./vendor/sql-wasm.js"></script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div class="boot-screen">
+      <div class="mono text-green">&gt; BOOTING LEXICON//TERM ...</div>
+      <div class="mono text-muted">INITIALIZING INDEXEDDB &amp; SRS ENGINE</div>
+    </div>
+  </div>
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
